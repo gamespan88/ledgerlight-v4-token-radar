@@ -1,362 +1,397 @@
-/* Ledgerlight model — every number on the page is computed here, in the
-   open; the same file is loaded by the dashboard and required by main.ts,
-   so board.json and the screen cannot disagree. No name is hardcoded.
-   Odds: logistic regression for "records a token" over 518 dated peers:
-   no-token age with 1/2/4-year hinges, size, 7-day growth, shrunk category
-   rate, primary-chain one-hot (top 8), shrunk multi-chain rate. Value:
-   Huber log10(market cap) on size, age, chain count, shrunk category
-   offset. Both judged out-of-fold and walk-forward.
-   Implied value = value-if-it-launches x token odds. Never a promise. */
-(function (g) {
-  'use strict';
-  var WRAPPED_CATS = { Bridge: 1, 'Canonical Bridge': 1, 'Liquid Staking': 1,
-    'Liquid Restaking': 1, 'Restaked BTC': 1, CEX: 1 };
-  var VERSION_TAIL = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
-  var WRAPPED_WORD = /\b(wrapped|staked|staking)\b/i;
-  var EXCHANGE_HEAD = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/;
-  var DAY = 86400000;
-
-  function num(v, d) { return (typeof v === 'number' && isFinite(v)) ? v : d; }
-  function clip(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
-  function hasToken(p) { return !!(p.gecko_id || p.symbol); }
-  function ageDays(p, asOfMs) {
-    if (!p.listed_at) return null;
-    var t = Date.parse(String(p.listed_at).slice(0, 10) + 'T00:00:00Z');
-    return isFinite(t) ? Math.max(0, Math.round((asOfMs - t) / DAY)) : null;
-  }
-  /* Why a protocol is set aside, mirroring the watchlist rule. */
-  function setAsideReason(p) {
-    if (hasToken(p)) return 'token recorded';
-    if (WRAPPED_CATS[p.category]) return 'wrapped / staked / bridge / CEX';
-    if (VERSION_TAIL.test(p.name || '')) return 'version tail';
-    if (WRAPPED_WORD.test(p.name || '') || EXCHANGE_HEAD.test(p.name || '')) return 'wrapped / exchange name';
-    return null;
-  }
-  function raw(p, asOfMs) {
-    var days = ageDays(p, asOfMs);
-    var age = days === null ? 1.5 : Math.min(days / 365.25, 6);
-    return {
-      lt: Math.log10(Math.max(1, num(p.tvl_usd, 0))) - 8,
-      age: age, ageKnown: days === null ? 0 : 1,
-      ageH1: Math.max(0, age - 1), ageH2: Math.max(0, age - 2),
-      ageH4: Math.max(0, age - 4),
-      /* change_7d is in per cent in the snapshot; winsorise at ±40pp. */
-      ch: clip(num(p.change_7d, 0), -40, 40) / 20,
-      chains: Math.log1p((p.chains || []).length),
-      cat: p.category || 'Uncategorised',
-      chainList: (p.chains && p.chains.length) ? p.chains.slice() : ['?'],
-      primary: (p.chains && p.chains[0]) || '?',
-      slugLen: String(p.slug).length / 20
-    };
-  }
-  function dot(a, b) { var s = 0; for (var i = 0; i < a.length; i++) s += a[i] * b[i]; return s; }
-  function solve(A, b) {
-    var n = b.length, i, j, k;
-    for (i = 0; i < n; i++) {
-      var piv = i;
-      for (k = i + 1; k < n; k++) if (Math.abs(A[k][i]) > Math.abs(A[piv][i])) piv = k;
-      var ta = A[i]; A[i] = A[piv]; A[piv] = ta;
-      var tb = b[i]; b[i] = b[piv]; b[piv] = tb;
-      for (k = i + 1; k < n; k++) {
-        var f = A[k][i] / (A[i][i] || 1e-12);
-        for (j = i; j < n; j++) A[k][j] -= f * A[i][j];
-        b[k] -= f * b[i];
-      }
-    }
-    var w = new Array(n).fill(0);
-    for (i = n - 1; i >= 0; i--) {
-      var s = b[i];
-      for (j = i + 1; j < n; j++) s -= A[i][j] * w[j];
-      w[i] = s / (A[i][i] || 1e-12);
-    }
-    return w;
-  }
-  function hashSlug(s) {
-    var h = 2166136261;
-    for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
-    return (h >>> 0) % 5;
-  }
-  function auc(y, s) {
-    var pos = [], neg = [], i, j, win = 0;
-    for (i = 0; i < y.length; i++) (y[i] ? pos : neg).push(s[i]);
-    for (i = 0; i < pos.length; i++) for (j = 0; j < neg.length; j++)
-      win += pos[i] > neg[j] ? 1 : pos[i] === neg[j] ? 0.5 : 0;
-    return win / Math.max(1, pos.length * neg.length);
-  }
-  function brier(y, s) {
-    var t = 0; for (var i = 0; i < y.length; i++) t += (s[i] - y[i]) * (s[i] - y[i]);
-    return t / Math.max(1, y.length);
-  }
-  function quantile(sorted, q) {
-    if (!sorted.length) return 0;
-    var at = clip(q, 0, 1) * (sorted.length - 1), lo = Math.floor(at);
-    return sorted[lo] + (sorted[Math.min(lo + 1, sorted.length - 1)] - sorted[lo]) * (at - lo);
-  }
-
-  /* ---- odds: logistic regression, Newton steps, L2 lambda 1 ----
-     Specs are cumulative term tests: [label, fields, category-rate shrink,
-     primary-chain one-hot count, multi-chain rate shrink]. */
-  var ODDS_SPECS = [
-    ['No-token age', ['age'], 0, 0, 0],
-    ['+ size (log TVL)', ['age', 'lt'], 0, 0, 0],
-    ['+ 7-day growth', ['age', 'lt', 'ch'], 0, 0, 0],
-    ['+ category rate (shrunk)', ['age', 'lt', 'ch'], 10, 0, 0],
-    ['+ age hinges 1/2/4y', ['age', 'ageH1', 'ageH2', 'ageH4', 'lt', 'ch'], 10, 0, 0],
-    ['+ primary-chain one-hot', ['age', 'ageH1', 'ageH2', 'ageH4', 'lt', 'ch'], 10, 8, 0],
-    ['+ multi-chain rate (shrunk)', ['age', 'ageH1', 'ageH2', 'ageH4', 'lt', 'ch'], 10, 8, 20],
-    ['placebo: slug length', ['age', 'ageH1', 'ageH2', 'ageH4', 'lt', 'ch', 'slugLen'], 10, 8, 20]
-  ];
-  function rateEncoder(train, keyOf, shrink) {
-    var base = 0, agg = {};
-    train.forEach(function (r) {
-      base += r.y;
-      var a = agg[keyOf(r)] || (agg[keyOf(r)] = { n: 0, k: 0 }); a.n++; a.k += r.y;
-    });
-    base /= Math.max(1, train.length);
-    return function (key) {
-      var a = agg[key] || { n: 0, k: 0 };
-      return ((a.k + shrink * base) / (a.n + shrink) - base) * 2;
-    };
-  }
-  function multiEncoder(train, shrink) {
-    var base = 0, agg = {};
-    train.forEach(function (r) {
-      base += r.y;
-      r.chainList.forEach(function (c) {
-        var a = agg[c] || (agg[c] = { n: 0, k: 0 }); a.n++; a.k += r.y;
-      });
-    });
-    base /= Math.max(1, train.length);
-    return function (r) {
-      var vals = r.chainList.map(function (c) {
-        var a = agg[c] || { n: 0, k: 0 };
-        return ((a.k + shrink * base) / (a.n + shrink) - base) * 2;
-      });
-      return vals.reduce(function (a, b) { return a + b; }, 0) / vals.length;
-    };
-  }
-  function topChains(train, n) {
-    var counts = {};
-    train.forEach(function (r) { counts[r.primary] = (counts[r.primary] || 0) + 1; });
-    return Object.keys(counts).sort(function (a, b) {
-      return counts[b] - counts[a] || (a < b ? -1 : 1);
-    }).slice(0, n);
-  }
-  function oddsDesign(train, spec) {
-    var catEnc = spec[2] ? rateEncoder(train, function (r) { return r.cat; }, spec[2]) : null;
-    var tops = spec[3] ? topChains(train, spec[3]) : [];
-    var multi = spec[4] ? multiEncoder(train, spec[4]) : null;
-    return { catEnc: catEnc, tops: tops, multi: multi,
-      x: function (r) {
-        var v = [1];
-        spec[1].forEach(function (k) { v.push(r[k]); });
-        if (catEnc) v.push(catEnc(r.cat));
-        tops.forEach(function (c) { v.push(r.primary === c ? 1 : 0); });
-        if (multi) v.push(multi(r));
-        return v;
-      } };
-  }
-  function fitLogistic(X, y, lambda) {
-    var n = X[0].length, w = new Array(n).fill(0), it, i, j;
-    for (it = 0; it < 100; it++) {
-      var grad = new Array(n).fill(0), H = [];
-      for (i = 0; i < n; i++) H.push(new Array(n).fill(0));
-      X.forEach(function (x, r) {
-        var p = 1 / (1 + Math.exp(-dot(w, x))), d = p - y[r], v = p * (1 - p) + 1e-9;
-        for (i = 0; i < n; i++) {
-          grad[i] += x[i] * d;
-          for (j = 0; j < n; j++) H[i][j] += x[i] * x[j] * v;
-        }
-      });
-      for (i = 1; i < n; i++) { grad[i] += lambda * w[i]; H[i][i] += lambda; }
-      var step = solve(H, grad), mx = 0;
-      for (i = 0; i < n; i++) { w[i] -= step[i]; mx = Math.max(mx, Math.abs(step[i])); }
-      if (mx < 1e-10) break;
-    }
-    return w;
-  }
-  function oddsPredict(train, rows, spec) {
-    var design = oddsDesign(train, spec);
-    var w = fitLogistic(train.map(design.x), train.map(function (r) { return r.y; }), 1);
-    return { w: w, design: design, p: rows.map(function (r) {
-      return 1 / (1 + Math.exp(-dot(w, design.x(r))));
-    }) };
-  }
-  /* Sequential evidence: each term judged out-of-fold and walk-forward. */
-  function oddsEvidence(train) {
-    var y = train.map(function (r) { return r.y; });
-    var base = y.reduce(function (a, b) { return a + b; }, 0) / y.length;
-    var out = [{ term: 'Base rate', brier: brier(y, y.map(function () { return base; })),
-      auc: 0.5, wfBrier: null, wfAuc: null, kept: null }];
-    var byDate = train.slice().sort(function (a, b) { return a.listed - b.listed; });
-    ODDS_SPECS.forEach(function (spec) {
-      var oof = new Array(train.length), k, b;
-      for (k = 0; k < 5; k++) {
-        var tr = [], te = [], idx = [];
-        train.forEach(function (r, i) {
-          if (hashSlug(r.slug) === k) { te.push(r); idx.push(i); } else tr.push(r);
-        });
-        oddsPredict(tr, te, spec).p.forEach(function (p, j) { oof[idx[j]] = p; });
-      }
-      var wfY = [], wfP = [];
-      for (b = 1; b < 5; b++) {
-        var cut = Math.floor(byDate.length * b / 5);
-        var end = Math.floor(byDate.length * (b + 1) / 5);
-        oddsPredict(byDate.slice(0, cut), byDate.slice(cut, end), spec).p
-          .forEach(function (p, j) { wfP.push(p); wfY.push(byDate[cut + j].y); });
-      }
-      out.push({ term: spec[0], brier: brier(y, oof), auc: auc(y, oof),
-        wfBrier: brier(wfY, wfP), wfAuc: auc(wfY, wfP), oof: oof });
-    });
-    for (var i = 1; i < out.length; i++) {
-      var prev = out[i - 1];
-      out[i].kept = out[i].brier < prev.brier && out[i].auc > prev.auc;
-    }
-    /* Row 0 is the base rate; shipped is row 7 (multi-chain rate). The
-       slug-length placebo after it is a test, not a shipped term. */
-    out.shipped = 7;
-    return out;
-  }
-
-  /* ---- value: Huber regression of log10 cap, shrunk category offset ---- */
-  var VALUE_SPECS = [
-    ['Flat multiple of TVL', [], 0],
-    ['Size curve (log TVL)', ['lt'], 0],
-    ['+ category offset (shrunk)', ['lt'], 20],
-    ['+ no-token age', ['lt', 'age'], 20],
-    ['+ chain count', ['lt', 'age', 'chains'], 20],
-    ['+ 7-day growth', ['lt', 'age', 'chains', 'ch'], 20],
-    ['placebo: slug length', ['lt', 'age', 'chains', 'slugLen'], 20]
-  ];
-  function valueX(r, spec) {
-    var x = [1];
-    spec.forEach(function (k) { x.push(r[k]); });
-    return x;
-  }
-  function fitHuber(X, y, lambda) {
-    var n = X[0].length;
-    function weighted(wt) {
-      var A = [], b = new Array(n).fill(0), i, j;
-      for (i = 0; i < n; i++) A.push(new Array(n).fill(0));
-      X.forEach(function (x, r) {
-        for (i = 0; i < n; i++) {
-          b[i] += wt[r] * x[i] * y[r];
-          for (j = 0; j < n; j++) A[i][j] += wt[r] * x[i] * x[j];
-        }
-      });
-      for (i = 1; i < n; i++) A[i][i] += lambda;
-      return solve(A, b);
-    }
-    var w = weighted(y.map(function () { return 1; }));
-    for (var it = 0; it < 60; it++) {
-      var wt = y.map(function (v, r) {
-        var e = Math.abs(v - dot(w, X[r]));
-        return Math.min(1, 0.5 / Math.max(e, 1e-9));
-      });
-      var w2 = weighted(wt), mx = 0;
-      w2.forEach(function (v, i) { mx = Math.max(mx, Math.abs(v - w[i])); });
-      w = w2;
-      if (mx < 1e-10) break;
-    }
-    return w;
-  }
-  function valueFit(peers, spec, shrink) {
-    var X = peers.map(function (r) { return valueX(r, spec); });
-    var y = peers.map(function (r) { return r.logCap; });
-    var w = fitHuber(X, y, 1), offsets = {}, counts = {};
-    if (shrink) {
-      var agg = {};
-      peers.forEach(function (r, i) {
-        var a = agg[r.cat] || (agg[r.cat] = { n: 0, sum: 0 });
-        a.n++; a.sum += y[i] - dot(w, X[i]);
-      });
-      Object.keys(agg).forEach(function (c) {
-        counts[c] = agg[c].n;
-        offsets[c] = clip((agg[c].sum / agg[c].n) * (agg[c].n / (agg[c].n + shrink)), -0.6, 0.6);
-      });
-    }
-    return { w: w, offsets: offsets, counts: counts,
-      predict: function (r) { return dot(w, valueX(r, spec)) + (offsets[r.cat] || 0); } };
-  }
-  function valueEvidence(peers) {
-    var out = [];
-    VALUE_SPECS.forEach(function (sp) {
-      var spec = sp[1], shrink = sp[2], oof = new Array(peers.length);
-      for (var k = 0; k < 5; k++) {
-        var tr = [], te = [], idx = [];
-        peers.forEach(function (r, i) {
-          if (hashSlug(r.slug) === k) { te.push(r); idx.push(i); } else tr.push(r);
-        });
-        var fit = valueFit(tr, spec, shrink);
-        te.forEach(function (r, j) { oof[idx[j]] = fit.predict(r); });
-      }
-      var errs = peers.map(function (r, i) { return Math.abs(r.logCap - oof[i]); });
-      var sorted = errs.slice().sort(function (a, b) { return a - b; });
-      var rmse = Math.sqrt(peers.reduce(function (s, r, i) {
-        var e = r.logCap - oof[i]; return s + e * e;
-      }, 0) / peers.length);
-      out.push({ term: sp[0], miss: Math.pow(10, quantile(sorted, 0.5)), rmse: rmse,
-        within4: errs.filter(function (e) { return e < Math.log10(4); }).length / errs.length,
-        oof: oof });
-    });
-    for (var i = 1; i < out.length; i++) {
-      /* Size is judged on RMSE (it sets the scale); later terms must cut the
-         median miss without blowing up RMSE — the placebo fails that. */
-      out[i].kept = i === 1 ? out[i].rmse < out[i - 1].rmse
-        : out[i].miss < out[i - 1].miss && out[i].rmse < out[i - 1].rmse + 0.01;
-    }
-    /* Shipped: row 4 (chain count); 7-day growth and the placebo are tests
-       that failed held-out and stay out of the shipped value model. */
-    out.shipped = 4;
-    return out;
-  }
-  /* Residual quantiles of the shipped value spec, out-of-fold: the bands. */
-  function residualBands(peers, oof) {
-    var resid = peers.map(function (r, i) { return r.logCap - oof[i]; })
-      .sort(function (a, b) { return a - b; });
-    function coverage(lo, hi) {
-      return resid.filter(function (e) { return e >= lo && e <= hi; }).length / resid.length;
-    }
-    var q = function (v) { return quantile(resid, v); };
-    return { p10: q(0.1), p25: q(0.25), p75: q(0.75), p90: q(0.9),
-      cov50: coverage(q(0.25), q(0.75)), cov80: coverage(q(0.1), q(0.9)) };
-  }
-  function mulberry(seed) {
-    return function () {
-      seed = (seed + 0x6D2B79F5) >>> 0;
-      var t = seed;
-      t = Math.imul(t ^ (t >>> 15), t | 1);
-      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-  }
-  /* Bootstrap rank ranges: refit both models on resampled peers (seeded). */
-  function bootstrapRanks(train, peers, rows, rounds) {
-    var rand = mulberry(20261114), ranks = rows.map(function () { return []; });
-    var oddsSpec = ODDS_SPECS[6], valueSpec = VALUE_SPECS[4][1];
-    for (var b = 0; b < rounds; b++) {
-      var tr = [], pe = [], i;
-      for (i = 0; i < train.length; i++) tr.push(train[Math.floor(rand() * train.length)]);
-      for (i = 0; i < peers.length; i++) pe.push(peers[Math.floor(rand() * peers.length)]);
-      var odds = oddsPredict(tr, rows, oddsSpec).p;
-      var vf = valueFit(pe, valueSpec, 20);
-      var vals = rows.map(function (r, j) { return Math.pow(10, vf.predict(r)) * odds[j]; });
-      var order = vals.map(function (v, j) { return [v, j]; })
-        .sort(function (a, c) { return c[0] - a[0]; });
-      order.forEach(function (pair, rank) { ranks[pair[1]].push(rank + 1); });
-    }
-    return ranks.map(function (list) {
-      var s = list.slice().sort(function (a, b) { return a - b; });
-      return [Math.round(quantile(s, 0.1)), Math.round(quantile(s, 0.9))];
-    });
-  }
-
-  var api = { WRAPPED_CATS: WRAPPED_CATS, num: num, clip: clip, hasToken: hasToken,
-    ageDays: ageDays, setAsideReason: setAsideReason,
-    raw: raw, hashSlug: hashSlug, auc: auc, brier: brier, quantile: quantile,
-    ODDS_SPECS: ODDS_SPECS, VALUE_SPECS: VALUE_SPECS, oddsPredict: oddsPredict,
-    oddsEvidence: oddsEvidence, valueFit: valueFit, valueEvidence: valueEvidence,
-    residualBands: residualBands, bootstrapRanks: bootstrapRanks };
-  g.LedgerModel = api;
-  if (typeof module !== 'undefined' && module.exports) module.exports = api;
-})(typeof window !== 'undefined' ? window : globalThis);
+/* Ledgerlight's shared modelling core, in one auditable place.
+   One implementation serves both the browser page and the Node entry
+   point, which keeps the published board and the on-screen figures in
+   lockstep. Nothing protocol-specific is baked in.
+   Token odds come from a logistic fit over dated peers, using how long
+   each has gone without a token (with hinges at one, two and four
+   years), scale, recent growth, a shrunk category rate, leading-chain
+   indicators and a shrunk multi-chain rate. Launch value comes from a
+   Huber fit of log market cap on scale, age and chain count, with a
+   shrunk category offset. Every term is scored held-out, and the odds
+   terms are also scored walk-forward.
+   Implied value multiplies launch value by token odds; it is an
+   estimate under stated assumptions, never a promise. */
+(function (globalScope) { 'use strict';
+  var WRAPPED_CATEGORIES = { Bridge: 1, 'Canonical Bridge': 1,
+    'Liquid Staking': 1, 'Liquid Restaking': 1, 'Restaked BTC': 1, CEX: 1 };
+  var VERSION_SUFFIX = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
+  var WRAPPED_NAME_WORD = /\b(wrapped|staked|staking)\b/i;
+  var EXCHANGE_NAME_HEAD = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/;
+  var DAY_MS = 86400000;
+  function asNumber(value, fallback) {
+    return (typeof value === 'number' && isFinite(value)) ? value : fallback; }
+  function clampWithin(value, low, high) {
+    return Math.max(low, Math.min(high, value)); }
+  function recordsToken(protocol) { return !!(protocol.gecko_id || protocol.symbol); }
+  function daysSinceListing(protocol, asOfMs) {
+    if (!protocol.listed_at) return null;
+    var listedMs = Date.parse(String(protocol.listed_at).slice(0, 10) + 'T00:00:00Z');
+    return isFinite(listedMs)
+      ? Math.max(0, Math.round((asOfMs - listedMs) / DAY_MS)) : null; }
+  /* The reason a protocol sits outside the ranked board, if any. */
+  function exclusionReason(protocol) {
+    if (recordsToken(protocol)) return 'token recorded';
+    if (WRAPPED_CATEGORIES[protocol.category]) return 'wrapped / staked / bridge / CEX';
+    if (VERSION_SUFFIX.test(protocol.name || '')) return 'version tail';
+    if (WRAPPED_NAME_WORD.test(protocol.name || '') ||
+        EXCHANGE_NAME_HEAD.test(protocol.name || '')) return 'wrapped / exchange name';
+    return null; }
+  function featureRow(protocol, asOfMs) {
+    var listedDays = daysSinceListing(protocol, asOfMs);
+    var ageYears = listedDays === null ? 1.5 : Math.min(listedDays / 365.25, 6);
+    return { lt: Math.log10(Math.max(1, asNumber(protocol.tvl_usd, 0))) - 8,
+      age: ageYears, ageKnown: listedDays === null ? 0 : 1,
+      ageH1: Math.max(0, ageYears - 1), ageH2: Math.max(0, ageYears - 2),
+      ageH4: Math.max(0, ageYears - 4),
+      /* Snapshot growth is percent; clip it to plus or minus 40 points. */
+      ch: clampWithin(asNumber(protocol.change_7d, 0), -40, 40) / 20,
+      chains: Math.log1p((protocol.chains || []).length),
+      cat: protocol.category || 'Uncategorised',
+      chainList: (protocol.chains && protocol.chains.length)
+        ? protocol.chains.slice() : ['?'],
+      primary: (protocol.chains && protocol.chains[0]) || '?',
+      slugLen: String(protocol.slug).length / 20 }; }
+  function dotProduct(left, right) {
+    var total = 0;
+    for (var idx = 0; idx < left.length; idx++) total += left[idx] * right[idx];
+    return total; }
+  function solveLinear(matrix, rhs) {
+    var size = rhs.length, row, col, pivotRow;
+    for (row = 0; row < size; row++) {
+      var chosen = row;
+      for (pivotRow = row + 1; pivotRow < size; pivotRow++) {
+        if (Math.abs(matrix[pivotRow][row]) > Math.abs(matrix[chosen][row])) chosen = pivotRow; }
+      var heldRow = matrix[row]; matrix[row] = matrix[chosen]; matrix[chosen] = heldRow;
+      var heldRhs = rhs[row]; rhs[row] = rhs[chosen]; rhs[chosen] = heldRhs;
+      for (pivotRow = row + 1; pivotRow < size; pivotRow++) {
+        var factor = matrix[pivotRow][row] / (matrix[row][row] || 1e-12);
+        for (col = row; col < size; col++) matrix[pivotRow][col] -= factor * matrix[row][col];
+        rhs[pivotRow] -= factor * rhs[row]; } }
+    var solution = new Array(size).fill(0);
+    for (row = size - 1; row >= 0; row--) {
+      var remainder = rhs[row];
+      for (col = row + 1; col < size; col++) remainder -= matrix[row][col] * solution[col];
+      solution[row] = remainder / (matrix[row][row] || 1e-12); }
+    return solution; }
+  function foldOfSlug(slug) {
+    var hash = 2166136261;
+    for (var pos = 0; pos < slug.length; pos++) {
+      hash ^= slug.charCodeAt(pos); hash = Math.imul(hash, 16777619); }
+    return (hash >>> 0) % 5; }
+  function rankAuc(labels, scores) {
+    var positives = [], negatives = [], pIdx, nIdx, wins = 0;
+    for (pIdx = 0; pIdx < labels.length; pIdx++) {
+      (labels[pIdx] ? positives : negatives).push(scores[pIdx]); }
+    for (pIdx = 0; pIdx < positives.length; pIdx++) {
+      for (nIdx = 0; nIdx < negatives.length; nIdx++) {
+        wins += positives[pIdx] > negatives[nIdx] ? 1
+          : positives[pIdx] === negatives[nIdx] ? 0.5 : 0; } }
+    return wins / Math.max(1, positives.length * negatives.length); }
+  function brierScore(labels, scores) {
+    var squared = 0;
+    for (var idx = 0; idx < labels.length; idx++) {
+      squared += (scores[idx] - labels[idx]) * (scores[idx] - labels[idx]); }
+    return squared / Math.max(1, labels.length); }
+  function quantileOf(sortedValues, fraction) {
+    if (!sortedValues.length) return 0;
+    var position = clampWithin(fraction, 0, 1) * (sortedValues.length - 1);
+    var lower = Math.floor(position);
+    var upperValue = sortedValues[Math.min(lower + 1, sortedValues.length - 1)];
+    return sortedValues[lower] + (upperValue - sortedValues[lower]) * (position - lower); }
+  /* Odds terms, added one at a time so each can be judged on its own.
+     Each spec carries a label, feature fields, the category-rate
+     shrinkage, how many leading chains get indicators, and the
+     multi-chain shrinkage. The fit itself is Newton-stepped logistic
+     regression with an L2 penalty of one. */
+  var ODDS_TERM_SPECS = [
+    ['No-token age',
+      ['age'], 0, 0, 0],
+    ['+ size (log TVL)',
+      ['age', 'lt'], 0, 0, 0],
+    ['+ 7-day growth',
+      ['age', 'lt', 'ch'], 0, 0, 0],
+    ['+ category rate (shrunk)',
+      ['age', 'lt', 'ch'], 10, 0, 0],
+    ['+ age hinges 1/2/4y',
+      ['age', 'ageH1', 'ageH2', 'ageH4', 'lt', 'ch'], 10, 0, 0],
+    ['+ primary-chain one-hot',
+      ['age', 'ageH1', 'ageH2', 'ageH4', 'lt', 'ch'], 10, 8, 0],
+    ['+ multi-chain rate (shrunk)',
+      ['age', 'ageH1', 'ageH2', 'ageH4', 'lt', 'ch'], 10, 8, 20],
+    ['placebo: slug length',
+      ['age', 'ageH1', 'ageH2', 'ageH4', 'lt', 'ch', 'slugLen'], 10, 8, 20] ];
+  function shrunkRateEncoder(trainingRows, keyOf, shrink) {
+    var labelTotal = 0, groups = {};
+    trainingRows.forEach(function (row) {
+      labelTotal += row.y;
+      var group = groups[keyOf(row)] || (groups[keyOf(row)] = { n: 0, k: 0 });
+      group.n++; group.k += row.y; });
+    labelTotal /= Math.max(1, trainingRows.length);
+    return function (groupKey) {
+      var group = groups[groupKey] || { n: 0, k: 0 };
+      return ((group.k + shrink * labelTotal) / (group.n + shrink) - labelTotal) * 2; }; }
+  function multiChainEncoder(trainingRows, shrink) {
+    var labelTotal = 0, byChain = {};
+    trainingRows.forEach(function (row) {
+      labelTotal += row.y;
+      row.chainList.forEach(function (chain) {
+        var group = byChain[chain] || (byChain[chain] = { n: 0, k: 0 });
+        group.n++; group.k += row.y; }); });
+    labelTotal /= Math.max(1, trainingRows.length);
+    return function (row) {
+      var encoded = row.chainList.map(function (chain) {
+        var group = byChain[chain] || { n: 0, k: 0 };
+        return ((group.k + shrink * labelTotal) / (group.n + shrink) - labelTotal) * 2; });
+      return encoded.reduce(function (acc, item) { return acc + item; }, 0) / encoded.length; }; }
+  function leadingChains(trainingRows, keepCount) {
+    var tally = {};
+    trainingRows.forEach(function (row) {
+      tally[row.primary] = (tally[row.primary] || 0) + 1; });
+    return Object.keys(tally).sort(function (left, right) {
+      return tally[right] - tally[left] || (left < right ? -1 : 1);
+    }).slice(0, keepCount); }
+  function oddsDesignMatrix(trainingRows, spec) {
+    var categoryEncoder = spec[2]
+      ? shrunkRateEncoder(trainingRows, function (row) { return row.cat; }, spec[2]) : null;
+    var leading = spec[3] ? leadingChains(trainingRows, spec[3]) : [];
+    var multiChain = spec[4] ? multiChainEncoder(trainingRows, spec[4]) : null;
+    return { catEnc: categoryEncoder, tops: leading, multi: multiChain,
+      x: function (row) {
+        var vector = [1];
+        spec[1].forEach(function (field) { vector.push(row[field]); });
+        if (categoryEncoder) vector.push(categoryEncoder(row.cat));
+        leading.forEach(function (chain) {
+          vector.push(row.primary === chain ? 1 : 0); });
+        if (multiChain) vector.push(multiChain(row));
+        return vector; } }; }
+  function fitLogisticNewton(designRows, labels, lambda) {
+    var width = designRows[0].length, weights = new Array(width).fill(0);
+    var iteration, rowIdx, colIdx;
+    for (iteration = 0; iteration < 100; iteration++) {
+      var gradient = new Array(width).fill(0), hessian = [];
+      for (rowIdx = 0; rowIdx < width; rowIdx++) hessian.push(new Array(width).fill(0));
+      designRows.forEach(function (vector, sampleIdx) {
+        var probability = 1 / (1 + Math.exp(-dotProduct(weights, vector)));
+        var residual = probability - labels[sampleIdx];
+        var curvature = probability * (1 - probability) + 1e-9;
+        for (rowIdx = 0; rowIdx < width; rowIdx++) {
+          gradient[rowIdx] += vector[rowIdx] * residual;
+          for (colIdx = 0; colIdx < width; colIdx++) {
+            hessian[rowIdx][colIdx] += vector[rowIdx] * vector[colIdx] * curvature; } } });
+      for (rowIdx = 1; rowIdx < width; rowIdx++) {
+        gradient[rowIdx] += lambda * weights[rowIdx]; hessian[rowIdx][rowIdx] += lambda; }
+      var stepVector = solveLinear(hessian, gradient), largestStep = 0;
+      for (rowIdx = 0; rowIdx < width; rowIdx++) {
+        weights[rowIdx] -= stepVector[rowIdx];
+        largestStep = Math.max(largestStep, Math.abs(stepVector[rowIdx])); }
+      if (largestStep < 1e-10) break; }
+    return weights; }
+  function predictOdds(trainingRows, scoringRows, spec) {
+    var design = oddsDesignMatrix(trainingRows, spec);
+    var weights = fitLogisticNewton(
+      trainingRows.map(design.x),
+      trainingRows.map(function (row) { return row.y; }), 1);
+    return { w: weights, design: design, p: scoringRows.map(function (row) {
+      return 1 / (1 + Math.exp(-dotProduct(weights, design.x(row)))); }) }; }
+  /* Term-by-term odds evidence, scored both out-of-fold and in
+     listing-date order so later cohorts are predicted from earlier. */
+  function oddsTermEvidence(trainingRows) {
+    var labels = trainingRows.map(function (row) { return row.y; });
+    var baseRate = labels.reduce(function (acc, item) { return acc + item; }, 0) / labels.length;
+    var evidence = [{ term: 'Base rate',
+      brier: brierScore(labels, labels.map(function () { return baseRate; })),
+      auc: 0.5, wfBrier: null, wfAuc: null,
+      kept: null }];
+    var chronological = trainingRows.slice().sort(function (left, right) {
+      return left.listed - right.listed; });
+    ODDS_TERM_SPECS.forEach(function (spec) {
+      var heldOut = new Array(trainingRows.length), fold, block;
+      for (fold = 0; fold < 5; fold++) {
+        var foldTrain = [], foldTest = [], foldIndex = [];
+        trainingRows.forEach(function (row, idx) {
+          if (foldOfSlug(row.slug) === fold) { foldTest.push(row); foldIndex.push(idx); }
+          else foldTrain.push(row); });
+        predictOdds(foldTrain, foldTest, spec).p.forEach(function (prob, j) {
+          heldOut[foldIndex[j]] = prob; }); }
+      var walkLabels = [], walkScores = [];
+      for (block = 1; block < 5; block++) {
+        var cutAt = Math.floor(chronological.length * block / 5);
+        var blockEnd = Math.floor(chronological.length * (block + 1) / 5);
+        predictOdds(chronological.slice(0, cutAt),
+          chronological.slice(cutAt, blockEnd), spec).p
+          .forEach(function (prob, j) {
+            walkScores.push(prob); walkLabels.push(chronological[cutAt + j].y); }); }
+      evidence.push({ term: spec[0], brier: brierScore(labels, heldOut),
+        auc: rankAuc(labels, heldOut), wfBrier: brierScore(walkLabels, walkScores),
+        wfAuc: rankAuc(walkLabels, walkScores), oof: heldOut }); });
+    for (var termIdx = 1; termIdx < evidence.length; termIdx++) {
+      var previous = evidence[termIdx - 1];
+      evidence[termIdx].kept =
+        evidence[termIdx].brier < previous.brier && evidence[termIdx].auc > previous.auc; }
+    /* The base rate occupies row zero; the shipped odds model is the
+       multi-chain row, and the slug-length row after it is only a
+       placebo check. */
+    evidence.shipped = 7;
+    return evidence; }
+  /* Launch-value terms, likewise added in sequence: a Huber fit of
+     log market cap with a shrunk per-category offset on top. */
+  var VALUE_TERM_SPECS = [
+    ['Flat multiple of TVL',
+      [], 0],
+    ['Size curve (log TVL)',
+      ['lt'], 0],
+    ['+ category offset (shrunk)',
+      ['lt'], 20],
+    ['+ no-token age',
+      ['lt', 'age'], 20],
+    ['+ chain count',
+      ['lt', 'age', 'chains'], 20],
+    ['+ 7-day growth',
+      ['lt', 'age', 'chains', 'ch'], 20],
+    ['placebo: slug length',
+      ['lt', 'age', 'chains', 'slugLen'], 20] ];
+  function valueFeatures(row, fields) {
+    var vector = [1];
+    fields.forEach(function (field) { vector.push(row[field]); });
+    return vector; }
+  function fitHuberIrls(designRows, targets, lambda) {
+    var width = designRows[0].length;
+    function weightedSolve(sampleWeights) {
+      var normal = [], rhs = new Array(width).fill(0), rowIdx, colIdx;
+      for (rowIdx = 0; rowIdx < width; rowIdx++) normal.push(new Array(width).fill(0));
+      designRows.forEach(function (vector, sampleIdx) {
+        for (rowIdx = 0; rowIdx < width; rowIdx++) {
+          rhs[rowIdx] += sampleWeights[sampleIdx] * vector[rowIdx] * targets[sampleIdx];
+          for (colIdx = 0; colIdx < width; colIdx++) {
+            normal[rowIdx][colIdx] +=
+              sampleWeights[sampleIdx] * vector[rowIdx] * vector[colIdx]; } } });
+      for (rowIdx = 1; rowIdx < width; rowIdx++) normal[rowIdx][rowIdx] += lambda;
+      return solveLinear(normal, rhs); }
+    var weights = weightedSolve(targets.map(function () { return 1; }));
+    for (var iteration = 0; iteration < 60; iteration++) {
+      var sampleWeights = targets.map(function (target, sampleIdx) {
+        var absError = Math.abs(target - dotProduct(weights, designRows[sampleIdx]));
+        return Math.min(1, 0.5 / Math.max(absError, 1e-9)); });
+      var refitted = weightedSolve(sampleWeights), largestShift = 0;
+      refitted.forEach(function (value, idx) {
+        largestShift = Math.max(largestShift, Math.abs(value - weights[idx])); });
+      weights = refitted;
+      if (largestShift < 1e-10) break; }
+    return weights; }
+  function fitValueModel(peerRows, fields, shrinkAmount) {
+    var designRows = peerRows.map(function (row) { return valueFeatures(row, fields); });
+    var targets = peerRows.map(function (row) { return row.logCap; });
+    var weights = fitHuberIrls(designRows, targets, 1);
+    var categoryOffsets = {}, categoryCounts = {};
+    if (shrinkAmount) {
+      var residualGroups = {};
+      peerRows.forEach(function (row, idx) {
+        var group = residualGroups[row.cat] ||
+          (residualGroups[row.cat] = { n: 0, sum: 0 });
+        group.n++; group.sum += targets[idx] - dotProduct(weights, designRows[idx]); });
+      Object.keys(residualGroups).forEach(function (category) {
+        var group = residualGroups[category];
+        categoryCounts[category] = group.n;
+        categoryOffsets[category] = clampWithin(
+          (group.sum / group.n) * (group.n / (group.n + shrinkAmount)),
+          -0.6, 0.6); }); }
+    return { w: weights, offsets: categoryOffsets, counts: categoryCounts,
+      predict: function (row) {
+        return dotProduct(weights, valueFeatures(row, fields)) +
+          (categoryOffsets[row.cat] || 0); } }; }
+  function valueTermEvidence(peerRows) {
+    var evidence = [];
+    VALUE_TERM_SPECS.forEach(function (specEntry) {
+      var fields = specEntry[1], shrink = specEntry[2];
+      var heldOut = new Array(peerRows.length);
+      for (var fold = 0; fold < 5; fold++) {
+        var foldTrain = [], foldTest = [], foldIndex = [];
+        peerRows.forEach(function (row, idx) {
+          if (foldOfSlug(row.slug) === fold) { foldTest.push(row); foldIndex.push(idx); }
+          else foldTrain.push(row); });
+        var foldFit = fitValueModel(foldTrain, fields, shrink);
+        foldTest.forEach(function (row, j) {
+          heldOut[foldIndex[j]] = foldFit.predict(row); }); }
+      var absErrors = peerRows.map(function (row, idx) {
+        return Math.abs(row.logCap - heldOut[idx]); });
+      var sortedErrors = absErrors.slice().sort(function (left, right) {
+        return left - right; });
+      var rmse = Math.sqrt(peerRows.reduce(function (acc, row, idx) {
+        var error = row.logCap - heldOut[idx];
+        return acc + error * error; }, 0) / peerRows.length);
+      evidence.push({ term: specEntry[0],
+        miss: Math.pow(10, quantileOf(sortedErrors, 0.5)), rmse: rmse,
+        within4: absErrors.filter(function (error) {
+          return error < Math.log10(4); }).length / absErrors.length,
+        oof: heldOut }); });
+    for (var termIdx = 1; termIdx < evidence.length; termIdx++) {
+      /* The size term sets the scale, so it is judged on RMSE; later
+         terms must improve the median miss without materially
+         worsening RMSE, which is where the placebo falls down. */
+      evidence[termIdx].kept = termIdx === 1
+        ? evidence[termIdx].rmse < evidence[termIdx - 1].rmse
+        : evidence[termIdx].miss < evidence[termIdx - 1].miss &&
+          evidence[termIdx].rmse < evidence[termIdx - 1].rmse + 0.01; }
+    /* The shipped value model stops at chain count; growth and the
+       placebo were tested, failed held-out, and stay excluded. */
+    evidence.shipped = 4;
+    return evidence; }
+  /* Printed uncertainty bands are quantiles of the shipped model's
+     out-of-fold residuals, with their measured coverage alongside. */
+  function bandQuantiles(peerRows, heldOut) {
+    var residuals = peerRows.map(function (row, idx) {
+      return row.logCap - heldOut[idx]; })
+      .sort(function (left, right) { return left - right; });
+    function coverageBetween(low, high) {
+      return residuals.filter(function (error) {
+        return error >= low && error <= high; }).length / residuals.length; }
+    var atQuantile = function (fraction) { return quantileOf(residuals, fraction); };
+    return { p10: atQuantile(0.1), p25: atQuantile(0.25),
+      p75: atQuantile(0.75), p90: atQuantile(0.9),
+      cov50: coverageBetween(atQuantile(0.25), atQuantile(0.75)),
+      cov80: coverageBetween(atQuantile(0.1), atQuantile(0.9)) }; }
+  function seededRandom(seedState) {
+    return function nextRandom() {
+      seedState = (seedState + 0x6D2B79F5) >>> 0;
+      var mixed = seedState;
+      mixed = Math.imul(mixed ^ (mixed >>> 15), mixed | 1);
+      mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
+      return ((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296; }; }
+  /* Rank ranges come from refitting both models on resampled peers
+     under a fixed seed, so the printed ranges are reproducible. */
+  function bootstrapRankRanges(trainingRows, peerRows, scoringRows, rounds) {
+    var drawRandom = seededRandom(20261114);
+    var collectedRanks = scoringRows.map(function () { return []; });
+    var oddsSpec = ODDS_TERM_SPECS[6], valueFields = VALUE_TERM_SPECS[4][1];
+    for (var round = 0; round < rounds; round++) {
+      var resampledTrain = [], resampledPeers = [], drawIdx;
+      for (drawIdx = 0; drawIdx < trainingRows.length; drawIdx++) {
+        resampledTrain.push(
+          trainingRows[Math.floor(drawRandom() * trainingRows.length)]); }
+      for (drawIdx = 0; drawIdx < peerRows.length; drawIdx++) {
+        resampledPeers.push(peerRows[Math.floor(drawRandom() * peerRows.length)]); }
+      var roundOdds = predictOdds(resampledTrain, scoringRows, oddsSpec).p;
+      var roundValue = fitValueModel(resampledPeers, valueFields, 20);
+      var roundValues = scoringRows.map(function (row, j) {
+        return Math.pow(10, roundValue.predict(row)) * roundOdds[j]; });
+      var rankedPairs = roundValues.map(function (value, j) { return [value, j]; })
+        .sort(function (left, right) { return right[0] - left[0]; });
+      rankedPairs.forEach(function (pair, rankIdx) {
+        collectedRanks[pair[1]].push(rankIdx + 1); }); }
+    return collectedRanks.map(function (rankList) {
+      var sortedRanks = rankList.slice().sort(function (left, right) {
+        return left - right; });
+      return [Math.round(quantileOf(sortedRanks, 0.1)),
+        Math.round(quantileOf(sortedRanks, 0.9))]; }); }
+  var exportedApi = {
+    WRAPPED_CATS: WRAPPED_CATEGORIES, num: asNumber, clip: clampWithin,
+    hasToken: recordsToken, ageDays: daysSinceListing,
+    setAsideReason: exclusionReason, raw: featureRow, hashSlug: foldOfSlug,
+    auc: rankAuc, brier: brierScore, quantile: quantileOf,
+    ODDS_SPECS: ODDS_TERM_SPECS, VALUE_SPECS: VALUE_TERM_SPECS,
+    oddsPredict: predictOdds, oddsEvidence: oddsTermEvidence,
+    valueFit: fitValueModel, valueEvidence: valueTermEvidence,
+    residualBands: bandQuantiles, bootstrapRanks: bootstrapRankRanges };
+  globalScope.LedgerModel = exportedApi;
+  if (typeof module !== 'undefined' && module.exports) module.exports = exportedApi;
+})(typeof window === 'undefined' ? globalThis : window);
